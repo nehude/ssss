@@ -503,7 +503,7 @@ def build_recap(rows):
 def maybe_recap(st, rows, force=False):
     local = datetime.now(LOCAL_TZ)
     today = local.strftime("%Y-%m-%d")
-    if not force and (local.hour < RECAP_HOUR or st.get("last_recap") == today):
+    if not force and (not RECAP_HOUR <= local.hour < RECAP_HOUR + 3 or st.get("last_recap") == today):
         return
     body = build_recap(rows)
     if len(body.encode()) > 3900:

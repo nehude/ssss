@@ -184,22 +184,44 @@ def fetch_live_data(milestone_ids):
     return result
 
 
+LIVE_WORDS = {"live", "started", "inprogress", "in_progress", "ongoing", "interrupted"}
+
+
+def is_live(details):
+    st = str(details.get("status", "")).lower()
+    wst = str(details.get("widget_status", "")).lower()
+    return st in LIVE_WORDS or wst == "live"
+
+
+def round_scores(details, side):
+    """side 1 = competitor1/home, 2 = competitor2/away."""
+    keys = (f"competitor{side}_round_scores", "home_round_scores" if side == 1 else "away_round_scores")
+    for k in keys:
+        if details.get(k):
+            return details[k]
+    return []
+
+
 def current_set(details):
     """Work out which set is being played. Returns int or None."""
-    home = details.get("home_round_scores") or []
-    away = details.get("away_round_scores") or []
+    cr = details.get("completed_rounds")
+    if isinstance(cr, int):
+        return cr + 1
+    home, away = round_scores(details, 1), round_scores(details, 2)
     if not home and not away:
         return None
+    done = sum(1 for e in home + away
+               if isinstance(e, dict) and str(e.get("outcome", "")).lower() == "winner")
+    return done + 1
 
-    def won(entry):
-        return isinstance(entry, dict) and str(entry.get("outcome", "")).lower() == "winner"
 
-    sets_done = sum(1 for e in home if won(e)) + sum(1 for e in away if won(e))
-    has_outcomes = any(isinstance(e, dict) and "outcome" in e for e in home + away)
-    if has_outcomes:
-        return sets_done + 1
-    # no outcome info: assume the list includes the set in progress
-    return max(len(home), len(away))
+def match_events(milestone):
+    """Only the main match-winner event (skip set-winner side markets)."""
+    main = (milestone.get("details") or {}).get("main_game_event_ticker")
+    if main:
+        return [main]
+    evs = milestone.get("primary_event_tickers") or milestone.get("related_event_tickers") or []
+    return [e for e in evs if "SETWINNER" not in e.upper()][:1]
 
 
 def price_pct(market):
@@ -257,16 +279,18 @@ def run(max_minutes=None):
             live_count = 0
 
             for mid, details in live.items():
-                if str(details.get("status", "")).lower() != "live":
+                if not is_live(details):
                     continue
                 live_count += 1
                 s = current_set(details)
+                m = by_id.get(mid, {})
                 if s not in SETS:
                     continue
-                m = by_id.get(mid, {})
-                events = m.get("primary_event_tickers") or m.get("related_event_tickers") or []
-                for ev in events:
-                    for mk in fetch_markets(ev):
+                for ev in match_events(m):
+                    markets = fetch_markets(ev)
+                    prices = [p for p in (price_pct(x) for x in markets) if p is not None]
+                    log(f"  {m.get('title', ev)} | set {s} | top {max(prices) if prices else '?'}%")
+                    for mk in markets:
                         if str(mk.get("status", "active")).lower() not in ("active", "open"):
                             continue
                         p = price_pct(mk)

@@ -25,9 +25,15 @@ jobs:
           key: alert-state-${{ github.run_id }}
           restore-keys: alert-state-
 
+      - name: Send test push (manual runs only)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || 'tennis-72792af33ba3' }}
+        run: python3 kalshi_tennis_alert.py --test
+
       - name: Watch Kalshi tennis
         env:
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || 'tennis-72792af33ba3' }}
         run: python3 kalshi_tennis_alert.py --minutes 58
 
       - name: Save alert memory

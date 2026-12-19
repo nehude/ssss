@@ -13,6 +13,7 @@ Alerts (turn any off with the ALERTS setting):
   collapse  a player who opened at 85%+ falls under 50%
   decider   the deciding set starts (set 3 in best-of-3, set 5 in best-of-5)
   tiebreak  a set reaches 6-6
+  matchpt   match point, including tiebreaks and doubles deciding points
   closer    a player is one game from winning the match (up 5-0..5-4 or 6-5
             in the set that would clinch it)
 
@@ -58,7 +59,7 @@ def env_num(name, default):
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
 ALERTS = {a.strip() for a in os.environ.get(
-    "ALERTS", "high90,high80,swing,comeback,collapse,decider,tiebreak,closer").split(",") if a.strip()}
+    "ALERTS", "high90,high80,swing,comeback,collapse,decider,tiebreak,closer,matchpt").split(",") if a.strip()}
 SETS = {int(s) for s in os.environ.get("SETS", "2,3").split(",") if s.strip()}
 HIGH_LEVELS = [("high90", env_num("HIGH_A", 90)), ("high80", env_num("HIGH_B", 80))]
 SWING_POINTS = env_num("SWING_POINTS", 20)
@@ -67,7 +68,7 @@ COMEBACK_FROM, COMEBACK_TO = env_num("COMEBACK_FROM", 30), env_num("COMEBACK_TO"
 COLLAPSE_FROM, COLLAPSE_TO = env_num("COLLAPSE_FROM", 85), env_num("COLLAPSE_TO", 50)
 RECAP_HOUR = int(os.environ.get("RECAP_HOUR", "10"))
 PRICE_FIELD = os.environ.get("PRICE_FIELD", "last").lower()
-POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "20"))
+POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "10"))
 DATA_DIR = os.environ.get("DATA_DIR", "data")
 STATE_FILE = os.path.join(DATA_DIR, "state.json")
 ALERTS_CSV = os.path.join(DATA_DIR, "alerts.csv")
@@ -84,6 +85,7 @@ LABELS = {
     "comeback": "Underdog comeback", "collapse": "Favorite in trouble",
     "decider": "Deciding set (favorite)", "tiebreak": "Tiebreak (favorite)",
     "closer": "One game from winning",
+    "matchpt": "Match point",
 }
 
 DRY_RUN = "--dry-run" in sys.argv
@@ -293,6 +295,68 @@ def closing_side(d, bo):
         one_game_from_set = (mine == 5 and theirs <= 4) or (mine == 6 and theirs == 5)
         if one_game_from_set and sets_won(d, side) == need - 1:
             return side
+    return None
+
+
+GAME_POINTS = {0: 0, 15: 1, 30: 2, 40: 3, 1: 1, 2: 2, 3: 3}
+
+
+def point_score(d, side):
+    v = d.get(f"competitor{side}_current_round_score",
+              d.get("home_current_round_score" if side == 1 else "away_current_round_score"))
+    try:
+        return int(str(v).strip() or 0)
+    except ValueError:
+        return 0
+
+
+def advantage_side(d):
+    adv = str(d.get("advantage", "") or "").strip().lower()
+    if not adv:
+        return None
+    if adv in (str(d.get("competitor1_id", "")).lower(), "1", "home", "competitor1"):
+        return 1
+    if adv in (str(d.get("competitor2_id", "")).lower(), "2", "away", "competitor2"):
+        return 2
+    return None
+
+
+def match_point_side(d, bo, doubles=False):
+    """1 or 2 if that side has match point right now, else None."""
+    g = set_games(d)
+    s = current_set(d)
+    if not g or not s:
+        return None
+    need = bo // 2 + 1
+    deciding = s == bo
+    mtb = deciding and str(d.get("last_set_scoring_type", "")).lower() == "matchtiebreak"
+    in_tb = mtb or g == (6, 6)
+    p1, p2 = point_score(d, 1), point_score(d, 2)
+    for side, mine, theirs, gm, gt in ((1, p1, p2, g[0], g[1]), (2, p2, p1, g[1], g[0])):
+        if sets_won(d, side) != need - 1:
+            continue
+        if in_tb:
+            target = 7
+            if deciding:
+                try:
+                    target = int(d.get("last_set_tiebreak_points_to_win") or (10 if mtb else 7))
+                except ValueError:
+                    target = 10 if mtb else 7
+            if mine >= target - 1 and mine > theirs:
+                return side
+            continue
+        one_game_from_set = (gm == 5 and gt <= 4) or (gm == 6 and gt == 5)
+        if not one_game_from_set:
+            continue
+        a, b = GAME_POINTS.get(mine), GAME_POINTS.get(theirs)
+        if a is None or b is None:
+            continue
+        if a == 3 and b <= 2:                      # 40-0 / 40-15 / 40-30
+            return side
+        if a == 3 and b == 3:                      # deuce
+            adv = advantage_side(d)
+            if adv == side or (adv is None and doubles):  # ad, or no-ad deciding point
+                return side
     return None
 
 
@@ -548,6 +612,22 @@ class Watcher:
             if g == (6, 6) and not mtb_now:
                 self.fire(f"tiebreak|{ev}|set{s}", "tiebreak", m, ev, fav, fav_p, s,
                           f"🎾 Tiebreak in set {s}", f"{title}\n6–6. {odds}", priority="default")
+
+            doubles = "doubles" in str(m.get("type", "")).lower()
+            mp = match_point_side(d, bo, doubles)
+            if mp:
+                hit = market_for_side(m, mp, priced)
+                gm = g if g else (0, 0)
+                games = f"{gm[0]}-{gm[1]}" if mp == 1 else f"{gm[1]}-{gm[0]}"
+                key = f"matchpt|{ev}|set{s}|{mp}|{games}"
+                if hit:
+                    cmk, cp = hit
+                    self.fire(key, "matchpt", m, ev, cmk, cp, s,
+                              f"🏆 MATCH POINT: {player_name(cmk)} ({cp:.0f}%)",
+                              f"{title}\nSet {s}, games {games}. {odds}")
+                else:
+                    self.fire(key, "matchpt", m, ev, None, None, s,
+                              f"🏆 MATCH POINT — set {s}, {games}", f"{title}\n{odds}")
 
             side = None if mtb_now else closing_side(d, bo)
             if side:

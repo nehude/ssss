@@ -13,6 +13,8 @@ Alerts (turn any off with the ALERTS setting):
   collapse  a player who opened at 85%+ falls under 50%
   decider   the deciding set starts (set 3 in best-of-3, set 5 in best-of-5)
   tiebreak  a set reaches 6-6
+  closer    a player is one game from winning the match (up 5-0..5-4 or 6-5
+            in the set that would clinch it)
 
 Every alert is saved to data/alerts.csv with the price at alert time, and later
 filled in with whether that player won. Once a day (10 AM Central) you get a
@@ -56,7 +58,7 @@ def env_num(name, default):
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
 ALERTS = {a.strip() for a in os.environ.get(
-    "ALERTS", "high90,high80,swing,comeback,collapse,decider,tiebreak").split(",") if a.strip()}
+    "ALERTS", "high90,high80,swing,comeback,collapse,decider,tiebreak,closer").split(",") if a.strip()}
 SETS = {int(s) for s in os.environ.get("SETS", "2,3").split(",") if s.strip()}
 HIGH_LEVELS = [("high90", env_num("HIGH_A", 90)), ("high80", env_num("HIGH_B", 80))]
 SWING_POINTS = env_num("SWING_POINTS", 20)
@@ -81,6 +83,7 @@ LABELS = {
     "high90": "90%+ in set 2/3", "high80": "80%+ in set 2/3", "swing": "Big swing",
     "comeback": "Underdog comeback", "collapse": "Favorite in trouble",
     "decider": "Deciding set (favorite)", "tiebreak": "Tiebreak (favorite)",
+    "closer": "One game from winning",
 }
 
 DRY_RUN = "--dry-run" in sys.argv
@@ -273,6 +276,34 @@ def set_games(d):
         return int(a[s - 1].get("score", 0)), int(b[s - 1].get("score", 0))
     except Exception:
         return None
+
+
+def sets_won(d, side):
+    return sum(1 for e in round_scores(d, side)
+               if isinstance(e, dict) and str(e.get("outcome", "")).lower() == "winner")
+
+
+def closing_side(d, bo):
+    """1 or 2 if that side is one game from winning the match, else None."""
+    g = set_games(d)
+    if not g:
+        return None
+    need = bo // 2 + 1
+    for side, (mine, theirs) in ((1, g), (2, (g[1], g[0]))):
+        one_game_from_set = (mine == 5 and theirs <= 4) or (mine == 6 and theirs == 5)
+        if one_game_from_set and sets_won(d, side) == need - 1:
+            return side
+    return None
+
+
+def market_for_side(m, side, priced):
+    """Match competitor 1/2 (order in the title 'A vs B') to a market by surname."""
+    parts = str(m.get("title", "")).split(" vs ")
+    if len(parts) != 2:
+        return None
+    words = [w.strip().lower() for w in parts[side - 1].replace("/", " ").split() if len(w.strip()) > 1]
+    hits = [(mk, p) for mk, p in priced if words and all(w in player_name(mk).lower() for w in words)]
+    return hits[0] if len(hits) == 1 else None
 
 
 def best_of(m):
@@ -517,6 +548,21 @@ class Watcher:
             if g == (6, 6) and not mtb_now:
                 self.fire(f"tiebreak|{ev}|set{s}", "tiebreak", m, ev, fav, fav_p, s,
                           f"🎾 Tiebreak in set {s}", f"{title}\n6–6. {odds}", priority="default")
+
+            side = None if mtb_now else closing_side(d, bo)
+            if side:
+                hit = market_for_side(m, side, priced)
+                a, b = g if side == 1 else (g[1], g[0])
+                if hit:
+                    cmk, cp = hit
+                    name = player_name(cmk)
+                    self.fire(f"closer|{ev}|set{s}|{side}", "closer", m, ev, cmk, cp, s,
+                              f"🏁 {name} one game from winning — {a}-{b}, set {s}",
+                              f"{title}\nUp {a}-{b} in set {s}. {odds}")
+                else:  # couldn't tell which market is which player: alert without logging
+                    self.fire(f"closer|{ev}|set{s}|{side}", "closer", m, ev, None, None, s,
+                              f"🏁 One game from the match — {a}-{b}, set {s}",
+                              f"{title}\n{odds}")
             time.sleep(0.1)
 
     def run(self, max_minutes=None):

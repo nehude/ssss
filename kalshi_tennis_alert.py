@@ -1,70 +1,102 @@
 #!/usr/bin/env python3
 """
-Kalshi Tennis Alert
--------------------
-Watches every live tennis match on Kalshi. When a match is in set 2 or set 3
-and either player's market hits 90% (90c) or higher, it sends a push
-notification to your iPhone through the free ntfy app (https://ntfy.sh).
+Kalshi Tennis Alerts
+--------------------
+Watches every live tennis match on Kalshi (public data, no account needed) and
+pushes iPhone notifications through ntfy (https://ntfy.sh).
 
-No Kalshi account or API key needed - it only uses Kalshi's public data.
-Pure Python standard library, nothing to install.
+Alerts (turn any off with the ALERTS setting):
+  high90    a player is 90%+ in set 2 or 3
+  high80    a player is 80%+ in set 2 or 3
+  swing     a player's price jumps 20+ points within 5 minutes
+  comeback  a player who opened under 30% climbs over 60%
+  collapse  a player who opened at 85%+ falls under 50%
+  decider   the deciding set starts (set 3 in best-of-3, set 5 in best-of-5)
+  tiebreak  a set reaches 6-6
+
+Every alert is saved to data/alerts.csv with the price at alert time, and later
+filled in with whether that player won. Once a day (10 AM Central) you get a
+recap of the last 24 hours plus each alert type's all-time record, including
+the profit or loss per contract if you had bought the player in the alert,
+after Kalshi's approximate trading fee.
 
 Usage:
-    NTFY_TOPIC=my-secret-topic python3 kalshi_tennis_alert.py          # run forever
-    NTFY_TOPIC=my-secret-topic python3 kalshi_tennis_alert.py --test   # send a test push
-    python3 kalshi_tennis_alert.py --dry-run                           # print only, no pushes
-    python3 kalshi_tennis_alert.py --minutes 58                        # stop after 58 min
-
-Settings (environment variables, all optional except NTFY_TOPIC):
-    NTFY_TOPIC        your private ntfy topic name (make it long and random)
-    NTFY_SERVER       default https://ntfy.sh
-    THRESHOLD         default 90   (percent)
-    SETS              default 2,3  (which sets count)
-    PRICE_FIELD       default last (last = last trade price, bid = best yes bid)
-    POLL_SECONDS      default 20
-    STATE_FILE        default alert_state.json (remembers what it already alerted)
+    NTFY_TOPIC=... python3 kalshi_tennis_alert.py              # run forever
+    NTFY_TOPIC=... python3 kalshi_tennis_alert.py --minutes 58 # stop after 58 min
+    NTFY_TOPIC=... python3 kalshi_tennis_alert.py --test       # test push
+    NTFY_TOPIC=... python3 kalshi_tennis_alert.py --recap      # send recap now
+    python3 kalshi_tennis_alert.py --dry-run                   # print, don't push
 """
 
+import csv
 import json
+import math
 import os
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
+
+try:
+    from zoneinfo import ZoneInfo
+    LOCAL_TZ = ZoneInfo(os.environ.get("LOCAL_TZ", "America/Chicago"))
+except Exception:
+    LOCAL_TZ = timezone(timedelta(hours=-6))
 
 API = "https://api.elections.kalshi.com/trade-api/v2"
 
+
+def env_num(name, default):
+    return float(os.environ.get(name, default))
+
+
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
-THRESHOLD = float(os.environ.get("THRESHOLD", "90"))
+ALERTS = {a.strip() for a in os.environ.get(
+    "ALERTS", "high90,high80,swing,comeback,collapse,decider,tiebreak").split(",") if a.strip()}
 SETS = {int(s) for s in os.environ.get("SETS", "2,3").split(",") if s.strip()}
+HIGH_LEVELS = [("high90", env_num("HIGH_A", 90)), ("high80", env_num("HIGH_B", 80))]
+SWING_POINTS = env_num("SWING_POINTS", 20)
+SWING_MINUTES = env_num("SWING_MINUTES", 5)
+COMEBACK_FROM, COMEBACK_TO = env_num("COMEBACK_FROM", 30), env_num("COMEBACK_TO", 60)
+COLLAPSE_FROM, COLLAPSE_TO = env_num("COLLAPSE_FROM", 85), env_num("COLLAPSE_TO", 50)
+RECAP_HOUR = int(os.environ.get("RECAP_HOUR", "10"))
 PRICE_FIELD = os.environ.get("PRICE_FIELD", "last").lower()
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "20"))
-STATE_FILE = os.environ.get("STATE_FILE", "alert_state.json")
+DATA_DIR = os.environ.get("DATA_DIR", "data")
+STATE_FILE = os.path.join(DATA_DIR, "state.json")
+ALERTS_CSV = os.path.join(DATA_DIR, "alerts.csv")
+CSV_FIELDS = ["time_utc", "type", "tour", "match", "event", "market", "player",
+              "set", "price", "result", "settled_utc"]
 MILESTONE_REFRESH_SECONDS = 300
+RESULT_CHECK_SECONDS = 600
 
-# Event-ticker prefixes Kalshi uses for tennis match-winner events.
-TENNIS_PREFIXES = (
-    "KXATPMATCH", "KXWTAMATCH", "KXATPCHALLENGERMATCH", "KXWTACHALLENGERMATCH",
-    "KXITFMATCH", "KXITFWMATCH", "KXTENNIS", "KXATP", "KXWTA", "KXITF",
-)
+TENNIS_PREFIXES = ("KXATP", "KXWTA", "KXITF", "KXTENNIS")
+LIVE_WORDS = {"live", "started", "inprogress", "in_progress", "ongoing", "interrupted"}
+
+LABELS = {
+    "high90": "90%+ in set 2/3", "high80": "80%+ in set 2/3", "swing": "Big swing",
+    "comeback": "Underdog comeback", "collapse": "Favorite in trouble",
+    "decider": "Deciding set (favorite)", "tiebreak": "Tiebreak (favorite)",
+}
 
 DRY_RUN = "--dry-run" in sys.argv
 
 
 def log(*a):
-    print(datetime.now().strftime("%H:%M:%S"), *a, flush=True)
+    print(datetime.now(timezone.utc).strftime("%H:%M:%S"), *a, flush=True)
 
 
-# ---------------------------------------------------------------- HTTP helpers
+# ---------------------------------------------------------------- HTTP
 def get_json(path, params=None, retries=2):
     url = API + path
     if params:
         url += "?" + urllib.parse.urlencode(params, doseq=True)
     req = urllib.request.Request(url, headers={"Accept": "application/json",
-                                               "User-Agent": "kalshi-tennis-alert/1.0"})
+                                               "User-Agent": "kalshi-tennis-alert/2.0"})
     for attempt in range(retries + 1):
         try:
             with urllib.request.urlopen(req, timeout=20) as r:
@@ -75,7 +107,7 @@ def get_json(path, params=None, retries=2):
                 continue
             log("HTTP", e.code, "on", path)
             return None
-        except Exception as e:  # network hiccup
+        except Exception as e:
             if attempt < retries:
                 time.sleep(2)
                 continue
@@ -85,13 +117,12 @@ def get_json(path, params=None, retries=2):
 
 def push(title, message, click_url=None, priority="high", tags="tennis"):
     if DRY_RUN or not NTFY_TOPIC:
-        log("[PUSH]", title, "|", message, "|", click_url or "")
+        log("[PUSH]", title, "|", message.replace("\n", " / "), "|", click_url or "")
         return
     headers = {"Title": title.encode("utf-8"), "Priority": priority, "Tags": tags}
     if click_url:
         headers["Click"] = click_url
-    req = urllib.request.Request(f"{NTFY_SERVER}/{NTFY_TOPIC}",
-                                 data=message.encode("utf-8"),
+    req = urllib.request.Request(f"{NTFY_SERVER}/{NTFY_TOPIC}", data=message.encode("utf-8"),
                                  headers=headers, method="POST")
     try:
         urllib.request.urlopen(req, timeout=15).read()
@@ -100,31 +131,59 @@ def push(title, message, click_url=None, priority="high", tags="tennis"):
         log("Push failed:", e)
 
 
-# ---------------------------------------------------------------- state
+# ---------------------------------------------------------------- storage
 def load_state():
     try:
         with open(STATE_FILE) as f:
-            return json.load(f)
+            st = json.load(f)
     except Exception:
-        return {}
+        st = {}
+    st.setdefault("alerted", {})
+    st.setdefault("open", {})
+    st.setdefault("last_recap", "")
+    return st
 
 
-def save_state(state):
-    # forget alerts older than 2 days
-    cutoff = time.time() - 2 * 86400
-    state = {k: v for k, v in state.items() if v > cutoff}
+def save_state(st):
+    cutoff = time.time() - 3 * 86400
+    st["alerted"] = {k: v for k, v in st["alerted"].items() if v > cutoff}
+    st["open"] = {k: v for k, v in st["open"].items() if v.get("t", 0) > cutoff}
+    st["last_run"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1)
+    os.replace(tmp, STATE_FILE)
+
+
+def read_rows():
     try:
-        with open(STATE_FILE, "w") as f:
-            json.dump(state, f)
-    except Exception as e:
-        log("Could not save state:", e)
-    return state
+        with open(ALERTS_CSV, newline="") as f:
+            return list(csv.DictReader(f))
+    except FileNotFoundError:
+        return []
 
 
-# ---------------------------------------------------------------- Kalshi data
+def write_rows(rows):
+    os.makedirs(DATA_DIR, exist_ok=True)
+    tmp = ALERTS_CSV + ".tmp"
+    with open(tmp, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in CSV_FIELDS})
+    os.replace(tmp, ALERTS_CSV)
+
+
+def append_row(row):
+    rows = read_rows()
+    rows.append(row)
+    write_rows(rows)
+
+
+# ---------------------------------------------------------------- Kalshi parsing
 def is_tennis(m):
-    text = " ".join(str(m.get(k, "")) for k in ("type", "competition", "title")).lower()
-    if "tennis" in text or "atp" in text or "wta" in text:
+    if "tennis" in str(m.get("type", "")).lower():
         return True
     tickers = (m.get("primary_event_tickers") or []) + (m.get("related_event_tickers") or [])
     return any(t.upper().startswith(TENNIS_PREFIXES) for t in tickers)
@@ -133,26 +192,23 @@ def is_tennis(m):
 def fetch_tennis_milestones():
     since = (datetime.now(timezone.utc) - timedelta(hours=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
     out, cursor = [], None
-    for _ in range(20):  # page cap
+    for _ in range(20):
         params = {"limit": 500, "category": "Sports", "minimum_start_date": since}
         if cursor:
             params["cursor"] = cursor
         data = get_json("/milestones", params)
         if not data:
             break
-        for m in data.get("milestones", []):
-            if is_tennis(m):
-                out.append(m)
+        out += [m for m in data.get("milestones", []) if is_tennis(m)]
         cursor = data.get("cursor")
         if not cursor:
             break
-    # only keep ones that started already (or within a few minutes)
     now = datetime.now(timezone.utc)
     keep = []
     for m in out:
         try:
             start = datetime.fromisoformat(m["start_date"].replace("Z", "+00:00"))
-            if start > now + timedelta(minutes=10):
+            if start > now + timedelta(minutes=15):
                 continue
         except Exception:
             pass
@@ -160,158 +216,350 @@ def fetch_tennis_milestones():
     return keep
 
 
-def fetch_live_data(milestone_ids):
-    """Returns {milestone_id: details}."""
+def fetch_live_data(ids):
     result = {}
-    for i in range(0, len(milestone_ids), 50):
-        chunk = milestone_ids[i:i + 50]
+    for i in range(0, len(ids), 50):
+        chunk = ids[i:i + 50]
         data = get_json("/live_data/batch", {"milestone_ids": chunk})
-        if not data:
-            # fall back to one-by-one
+        items = (data or {}).get("live_datas")
+        if items is None and data:
+            items = next((v for v in data.values() if isinstance(v, list)), [])
+        if items is None:
             for mid in chunk:
                 d = get_json(f"/live_data/milestone/{mid}")
                 if d:
-                    ld = d.get("live_data") or d
-                    result[mid] = ld.get("details") or {}
+                    result[mid] = (d.get("live_data") or d).get("details") or {}
             continue
-        items = data.get("live_datas")
-        if items is None:  # unknown key name - take the first list in the response
-            items = next((v for v in data.values() if isinstance(v, list)), [])
         for it in items:
-            mid = it.get("milestone_id")
-            if mid:
-                result[mid] = it.get("details") or {}
+            if it.get("milestone_id"):
+                result[it["milestone_id"]] = it.get("details") or {}
     return result
 
 
-LIVE_WORDS = {"live", "started", "inprogress", "in_progress", "ongoing", "interrupted"}
+def is_live(d):
+    return (str(d.get("status", "")).lower() in LIVE_WORDS
+            or str(d.get("widget_status", "")).lower() == "live")
 
 
-def is_live(details):
-    st = str(details.get("status", "")).lower()
-    wst = str(details.get("widget_status", "")).lower()
-    return st in LIVE_WORDS or wst == "live"
+def is_over(d):
+    return (str(d.get("status", "")).lower() in ("closed", "complete", "ended", "finished")
+            or str(d.get("widget_status", "")).lower() == "finished")
 
 
-def round_scores(details, side):
-    """side 1 = competitor1/home, 2 = competitor2/away."""
-    keys = (f"competitor{side}_round_scores", "home_round_scores" if side == 1 else "away_round_scores")
-    for k in keys:
-        if details.get(k):
-            return details[k]
+def round_scores(d, side):
+    for k in (f"competitor{side}_round_scores", "home_round_scores" if side == 1 else "away_round_scores"):
+        if d.get(k):
+            return d[k]
     return []
 
 
-def current_set(details):
-    """Work out which set is being played. Returns int or None."""
-    cr = details.get("completed_rounds")
+def current_set(d):
+    cr = d.get("completed_rounds")
     if isinstance(cr, int):
         return cr + 1
-    home, away = round_scores(details, 1), round_scores(details, 2)
-    if not home and not away:
+    a, b = round_scores(d, 1), round_scores(d, 2)
+    if not a and not b:
         return None
-    done = sum(1 for e in home + away
-               if isinstance(e, dict) and str(e.get("outcome", "")).lower() == "winner")
-    return done + 1
+    return 1 + sum(1 for e in a + b if isinstance(e, dict) and str(e.get("outcome", "")).lower() == "winner")
 
 
-def match_events(milestone):
-    """Only the main match-winner event (skip set-winner side markets)."""
-    main = (milestone.get("details") or {}).get("main_game_event_ticker")
+def set_games(d):
+    """Games in the set being played, as (side1, side2), or None."""
+    a, b = round_scores(d, 1), round_scores(d, 2)
+    s = current_set(d)
+    if not s or len(a) < s or len(b) < s:
+        return None
+    try:
+        return int(a[s - 1].get("score", 0)), int(b[s - 1].get("score", 0))
+    except Exception:
+        return None
+
+
+def best_of(m):
+    try:
+        return int((m.get("details") or {}).get("best_of", 3))
+    except Exception:
+        return 3
+
+
+def tour_of(m):
+    d = m.get("details") or {}
+    tour = d.get("tour") or "Tennis"
+    if "doubles" in str(m.get("type", "")).lower():
+        tour += " Doubles"
+    return tour
+
+
+def match_events(m):
+    main = (m.get("details") or {}).get("main_game_event_ticker")
     if main:
         return [main]
-    evs = milestone.get("primary_event_tickers") or milestone.get("related_event_tickers") or []
+    evs = m.get("primary_event_tickers") or m.get("related_event_tickers") or []
     return [e for e in evs if "SETWINNER" not in e.upper()][:1]
 
 
-def price_pct(market):
-    """Yes price as a percent (0-100), from whichever fields the API returns."""
-    names = ["last_price"] if PRICE_FIELD == "last" else ["yes_bid"]
-    names += ["yes_bid", "last_price"]  # fallbacks
+def price_pct(mk):
+    names = (["last_price"] if PRICE_FIELD == "last" else ["yes_bid"]) + ["yes_bid", "last_price"]
     for n in names:
-        v = market.get(n + "_dollars")
-        if v not in (None, ""):
-            try:
-                return float(v) * 100
-            except ValueError:
-                pass
-        v = market.get(n)
-        if v not in (None, ""):
-            try:
-                return float(v)  # legacy cents
-            except ValueError:
-                pass
+        for key, scale in ((n + "_dollars", 100), (n, 1)):
+            v = mk.get(key)
+            if v not in (None, ""):
+                try:
+                    return float(v) * scale
+                except ValueError:
+                    pass
     return None
 
 
-def fetch_markets(event_ticker):
-    data = get_json("/markets", {"event_ticker": event_ticker, "limit": 50})
-    return (data or {}).get("markets", [])
+def fetch_markets(ev):
+    data = get_json("/markets", {"event_ticker": ev, "limit": 50})
+    mks = [x for x in (data or {}).get("markets", [])
+           if str(x.get("status", "active")).lower() in ("active", "open")]
+    return mks
 
 
-def player_name(market):
+def player_name(mk):
     for k in ("yes_sub_title", "subtitle", "title"):
-        if market.get(k):
-            return market[k]
-    return market.get("ticker", "?")
+        if mk.get(k):
+            return mk[k]
+    return mk.get("ticker", "?")
 
 
-# ---------------------------------------------------------------- main loop
-def run(max_minutes=None):
-    if not NTFY_TOPIC and not DRY_RUN:
-        log("NTFY_TOPIC is not set - printing alerts instead of pushing.")
-    log(f"Watching Kalshi tennis: sets {sorted(SETS)}, threshold {THRESHOLD:.0f}%, "
-        f"price={PRICE_FIELD}, every {POLL_SECONDS}s")
-    state = load_state()
-    milestones, last_refresh = [], 0
-    stop_at = time.time() + max_minutes * 60 if max_minutes else None
+def fee_cents(p):
+    """Kalshi taker fee per contract: 7% x P x (1-P), rounded up to the cent."""
+    return math.ceil(7 * p * (100 - p) / 10000 - 1e-9)
 
-    while stop_at is None or time.time() < stop_at:
-        loop_start = time.time()
-        try:
-            if time.time() - last_refresh > MILESTONE_REFRESH_SECONDS or not milestones:
-                milestones = fetch_tennis_milestones()
-                last_refresh = time.time()
-                log(f"{len(milestones)} tennis matches today/recent")
 
-            by_id = {m["id"]: m for m in milestones if m.get("id")}
-            live = fetch_live_data(list(by_id))
-            live_count = 0
+# ---------------------------------------------------------------- results + recap
+def update_results(rows):
+    pending = sorted({r["market"] for r in rows if not r.get("result") and r.get("market")})
+    if not pending:
+        return False
+    changed = False
+    for i in range(0, len(pending), 50):
+        data = get_json("/markets", {"tickers": ",".join(pending[i:i + 50]), "limit": 100})
+        found = {x.get("ticker"): x for x in (data or {}).get("markets", [])}
+        missing = [t for t in pending[i:i + 50] if t not in found]
+        for t in missing[:10]:  # fall back to single lookups
+            d = get_json(f"/markets/{t}")
+            if d and d.get("market"):
+                found[t] = d["market"]
+        for r in rows:
+            mk = found.get(r["market"])
+            if r.get("result") or not mk:
+                continue
+            res = str(mk.get("result", "")).lower()
+            if res in ("yes", "no"):
+                r["result"] = "win" if res == "yes" else "loss"
+                r["settled_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+                changed = True
+    return changed
 
-            for mid, details in live.items():
-                if not is_live(details):
-                    continue
-                live_count += 1
-                s = current_set(details)
-                m = by_id.get(mid, {})
-                if s not in SETS:
-                    continue
-                for ev in match_events(m):
-                    markets = fetch_markets(ev)
-                    prices = [p for p in (price_pct(x) for x in markets) if p is not None]
-                    log(f"  {m.get('title', ev)} | set {s} | top {max(prices) if prices else '?'}%")
-                    for mk in markets:
-                        if str(mk.get("status", "active")).lower() not in ("active", "open"):
-                            continue
-                        p = price_pct(mk)
-                        if p is None or p < THRESHOLD:
-                            continue
-                        key = f"{mk.get('ticker')}|set{s}"
-                        if key in state:
-                            continue
-                        state[key] = time.time()
-                        name = player_name(mk)
-                        title = f"🎾 {name} at {p:.0f}% — Set {s}"
-                        msg = f"{m.get('title', ev)}\nSet {s} in progress. {name} is {p:.0f}¢ on Kalshi."
-                        push(title, msg, click_url=f"https://kalshi.com/events/{ev}")
-                    time.sleep(0.15)  # be gentle with rate limits
 
-            state = save_state(state)
-            log(f"{live_count} live — checked")
-        except Exception as e:
-            log("Loop error:", e)
+def pnl(row):
+    p = float(row["price"])
+    f = fee_cents(p)
+    return (100 - p - f) if row["result"] == "win" else (-p - f)
 
-        time.sleep(max(1, POLL_SECONDS - (time.time() - loop_start)))
+
+def stats_line(rows):
+    done = [r for r in rows if r.get("result") in ("win", "loss")]
+    if not done:
+        return f"{len(rows)} alerts, none settled yet"
+    wins = sum(r["result"] == "win" for r in done)
+    avg_p = sum(float(r["price"]) for r in done) / len(done)
+    total = sum(pnl(r) for r in done)
+    return (f"{wins}/{len(done)} won ({100 * wins / len(done):.0f}%) · avg price {avg_p:.0f}¢ · "
+            f"P&L {total / len(done):+.1f}¢/contract ({total / 100:+.2f} $ total)")
+
+
+def build_recap(rows):
+    now = datetime.now(timezone.utc)
+    day_ago = now - timedelta(hours=24)
+    recent = [r for r in rows if datetime.fromisoformat(r["time_utc"]) >= day_ago]
+    lines = [f"Last 24h: {len(recent)} alerts"]
+    big = [r for r in recent if r["type"] == "high90"]
+    if big:
+        lines.append("\n90%+ alerts:")
+        for r in big[:15]:
+            mark = {"win": "✅", "loss": "❌"}.get(r.get("result"), "⏳")
+            lines.append(f"{mark} {r['player']} {float(r['price']):.0f}¢ set {r['set']}")
+        if len(big) > 15:
+            lines.append(f"…and {len(big) - 15} more")
+    lines.append("\nAll-time, if you bought the player in each alert:")
+    by_type = defaultdict(list)
+    for r in rows:
+        by_type[r["type"]].append(r)
+    for t in LABELS:
+        if by_type.get(t):
+            lines.append(f"• {LABELS[t]}: {stats_line(by_type[t])}")
+    by_tour = defaultdict(list)
+    for r in rows:
+        if r["type"] == "high90":
+            by_tour[r["tour"]].append(r)
+    if by_tour:
+        lines.append("\n90%+ by tour:")
+        for tour, rs in sorted(by_tour.items(), key=lambda x: -len(x[1])):
+            lines.append(f"• {tour}: {stats_line(rs)}")
+    lines.append("\nFees are estimated. Past results don't predict future ones.")
+    return "\n".join(lines)
+
+
+def maybe_recap(st, rows, force=False):
+    local = datetime.now(LOCAL_TZ)
+    today = local.strftime("%Y-%m-%d")
+    if not force and (local.hour < RECAP_HOUR or st.get("last_recap") == today):
+        return
+    body = build_recap(rows)
+    if len(body.encode()) > 3900:
+        body = body.encode()[:3900].decode(errors="ignore") + "…"
+    push(f"📊 Tennis alert recap — {local.strftime('%a %b %d')}", body,
+         click_url="https://kalshi.com/sports/tennis", priority="default", tags="bar_chart")
+    st["last_recap"] = today
+
+
+# ---------------------------------------------------------------- the watcher
+class Watcher:
+    def __init__(self):
+        self.st = load_state()
+        self.history = defaultdict(list)   # ticker -> [(t, price)]
+        self.premarket_done = set()
+
+    def already(self, key):
+        return key in self.st["alerted"]
+
+    def fire(self, key, kind, m, ev, mk, price, set_no, title, body, priority="high", silent=False):
+        """Returns True if this alert is new. silent=True logs it without a push."""
+        if self.already(key) or kind not in ALERTS:
+            return False
+        self.st["alerted"][key] = time.time()
+        if not silent:
+            push(title, body, click_url=f"https://kalshi.com/events/{ev}", priority=priority)
+        if mk is not None and price is not None:
+            append_row({"time_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                        "type": kind, "tour": tour_of(m), "match": m.get("title", ev),
+                        "event": ev, "market": mk.get("ticker", ""), "player": player_name(mk),
+                        "set": set_no or "", "price": f"{price:.0f}"})
+        return True
+
+    def record_open(self, mks):
+        for mk in mks:
+            p = price_pct(mk)
+            t = mk.get("ticker")
+            if p is not None and t and t not in self.st["open"]:
+                self.st["open"][t] = {"p": p, "t": time.time()}
+
+    def check_match(self, m, d):
+        s = current_set(d)
+        title = m.get("title", "")
+        for ev in match_events(m):
+            mks = fetch_markets(ev)
+            if not mks:
+                continue
+            self.record_open(mks)
+            priced = [(mk, price_pct(mk)) for mk in mks]
+            priced = [(mk, p) for mk, p in priced if p is not None]
+            if not priced:
+                continue
+            fav, fav_p = max(priced, key=lambda x: x[1])
+            log(f"  {title} | set {s} | {player_name(fav)} {fav_p:.0f}%")
+            now = time.time()
+
+            for mk, p in priced:
+                t = mk["ticker"]
+                name = player_name(mk)
+                hist = self.history[t]
+                hist.append((now, p))
+                hist[:] = [(ht, hp) for ht, hp in hist if now - ht <= SWING_MINUTES * 60]
+                opened = self.st["open"].get(t, {}).get("p")
+
+                # 90% / 80% in set 2 or 3
+                # (highest level first; if it fires, lower levels are only logged)
+                if s in SETS:
+                    pushed = False
+                    for kind, level in sorted(HIGH_LEVELS, key=lambda x: -x[1]):
+                        if p >= level:
+                            if self.fire(f"{kind}|{t}|set{s}", kind, m, ev, mk, p, s,
+                                         f"🎾 {name} at {p:.0f}% — Set {s}",
+                                         f"{title}\nSet {s} in progress. {name} is {p:.0f}¢.",
+                                         silent=pushed):
+                                pushed = True
+
+                # big swing up (a rise for one side is the drop for the other)
+                low = min(hp for _, hp in hist)
+                if p - low >= SWING_POINTS:
+                    bucket = int(now // (15 * 60))
+                    self.fire(f"swing|{ev}|{bucket}", "swing", m, ev, mk, p, s,
+                              f"⚡ Big swing: {name} {low:.0f}% → {p:.0f}%",
+                              f"{title}\nSet {s}. Moved {p - low:.0f} points in under "
+                              f"{SWING_MINUTES:.0f} min.", priority="default")
+
+                if opened is not None:
+                    if opened < COMEBACK_FROM and p > COMEBACK_TO:
+                        self.fire(f"comeback|{t}", "comeback", m, ev, mk, p, s,
+                                  f"🔥 Comeback: {name} {opened:.0f}% → {p:.0f}%",
+                                  f"{title}\nSet {s}. Opened at {opened:.0f}%, now {p:.0f}%.")
+                    if opened >= COLLAPSE_FROM and p < COLLAPSE_TO:
+                        self.fire(f"collapse|{t}", "collapse", m, ev, mk, p, s,
+                                  f"🚨 Favorite in trouble: {name} {opened:.0f}% → {p:.0f}%",
+                                  f"{title}\nSet {s}. Opened at {opened:.0f}%, now {p:.0f}%.")
+
+            odds = " vs ".join(f"{player_name(mk)} {p:.0f}%" for mk, p in priced)
+            bo = best_of(m)
+            if s == bo:
+                mtb = str(d.get("last_set_scoring_type", "")).lower() == "matchtiebreak"
+                label = "Match tiebreak" if mtb else f"Deciding set {s}"
+                self.fire(f"decider|{ev}", "decider", m, ev, fav, fav_p, s,
+                          f"🎯 {label} starting", f"{title}\n{odds}", priority="default")
+
+            g = set_games(d)
+            mtb_now = s == bo and str(d.get("last_set_scoring_type", "")).lower() == "matchtiebreak"
+            if g == (6, 6) and not mtb_now:
+                self.fire(f"tiebreak|{ev}|set{s}", "tiebreak", m, ev, fav, fav_p, s,
+                          f"🎾 Tiebreak in set {s}", f"{title}\n6–6. {odds}", priority="default")
+            time.sleep(0.1)
+
+    def run(self, max_minutes=None):
+        log(f"Alerts on: {', '.join(sorted(ALERTS))} | every {POLL_SECONDS}s")
+        milestones, last_refresh, last_results = [], 0, 0
+        stop_at = time.time() + max_minutes * 60 if max_minutes else None
+        while stop_at is None or time.time() < stop_at:
+            loop_start = time.time()
+            try:
+                if time.time() - last_refresh > MILESTONE_REFRESH_SECONDS or not milestones:
+                    milestones = fetch_tennis_milestones()
+                    last_refresh = time.time()
+                    log(f"{len(milestones)} tennis matches started or starting soon")
+                by_id = {m["id"]: m for m in milestones if m.get("id")}
+                live = fetch_live_data(list(by_id))
+                n_live = 0
+                for mid, d in live.items():
+                    m = by_id.get(mid, {})
+                    if is_live(d):
+                        n_live += 1
+                        self.check_match(m, d)
+                    elif not is_over(d) and mid not in self.premarket_done:
+                        # grab pre-match prices so comeback/collapse know the opening odds
+                        for ev in match_events(m):
+                            self.record_open(fetch_markets(ev))
+                        self.premarket_done.add(mid)
+
+                if time.time() - last_results > RESULT_CHECK_SECONDS:
+                    rows = read_rows()
+                    if update_results(rows):
+                        write_rows(rows)
+                    maybe_recap(self.st, rows)
+                    last_results = time.time()
+
+                save_state(self.st)
+                log(f"{n_live} live — checked")
+            except Exception as e:
+                log("Loop error:", repr(e))
+            time.sleep(max(1, POLL_SECONDS - (time.time() - loop_start)))
+        rows = read_rows()
+        if update_results(rows):
+            write_rows(rows)
+        save_state(self.st)
 
 
 if __name__ == "__main__":
@@ -319,7 +567,13 @@ if __name__ == "__main__":
         push("🎾 Kalshi tennis alert test", "If you see this, your iPhone alerts are working.",
              click_url="https://kalshi.com/sports/tennis")
         sys.exit(0)
-    mins = None
-    if "--minutes" in sys.argv:
-        mins = float(sys.argv[sys.argv.index("--minutes") + 1])
-    run(mins)
+    if "--recap" in sys.argv:
+        st = load_state()
+        rows = read_rows()
+        if update_results(rows):
+            write_rows(rows)
+        maybe_recap(st, rows, force=True)
+        save_state(st)
+        sys.exit(0)
+    mins = float(sys.argv[sys.argv.index("--minutes") + 1]) if "--minutes" in sys.argv else None
+    Watcher().run(mins)

@@ -1,11 +1,23 @@
-# Put this file at .github/workflows/tennis-alert.yml in a PUBLIC GitHub repo.
-# It runs the watcher ~24/7 for free: each hourly run watches for 58 minutes.
+# Runs the watcher ~24/7 for free: each hourly run watches for 57 minutes,
+# then saves alert history to data/ (which also keeps GitHub from pausing it).
 name: Kalshi tennis alerts
 
 on:
   schedule:
     - cron: "0 * * * *"
   workflow_dispatch:
+    inputs:
+      test_push:
+        description: "Send a test notification"
+        type: boolean
+        default: false
+      recap_now:
+        description: "Send the recap now"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
 
 concurrency:
   group: tennis-alert
@@ -15,30 +27,27 @@ jobs:
   watch:
     runs-on: ubuntu-latest
     timeout-minutes: 65
+    env:
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || 'tennis-72792af33ba3' }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Restore alert memory
-        uses: actions/cache/restore@v4
-        with:
-          path: alert_state.json
-          key: alert-state-${{ github.run_id }}
-          restore-keys: alert-state-
-
-      - name: Send test push (manual runs only)
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || 'tennis-72792af33ba3' }}
+      - name: Test push
+        if: inputs.test_push
         run: python3 kalshi_tennis_alert.py --test
 
-      - name: Watch Kalshi tennis
-        env:
-          NTFY_TOPIC: ${{ secrets.NTFY_TOPIC || 'tennis-72792af33ba3' }}
-        run: python3 kalshi_tennis_alert.py --minutes 58
+      - name: Recap now
+        if: inputs.recap_now
+        run: python3 kalshi_tennis_alert.py --recap
 
-      - name: Save alert memory
+      - name: Watch Kalshi tennis
+        run: python3 kalshi_tennis_alert.py --minutes 57
+
+      - name: Save alert history
         if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: alert_state.json
-          key: alert-state-${{ github.run_id }}
+        run: |
+          git config user.name "tennis-alert-bot"
+          git config user.email "tennis-alert-bot@users.noreply.github.com"
+          git add data/ || exit 0
+          git commit -qm "Update alert data" || exit 0
+          for i in 1 2 3; do git pull -q --rebase && git push -q && break; sleep 5; done

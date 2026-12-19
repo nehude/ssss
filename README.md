@@ -1,38 +1,28 @@
 # Kalshi Tennis Alerts → iPhone
 
-Pings your iPhone when any live Kalshi tennis match is in **set 2 or set 3** and a player hits **90%+**.
-You get one alert per player per set. Tap it to open the match on Kalshi.
+Watches every live Kalshi tennis match about every 20 seconds and sends ntfy push notifications.
 
-## 1. iPhone (2 min)
-1. Install **ntfy** from the App Store (free).
-2. Tap **+** and subscribe to a topic with a long random name, like `tennis-alerts-k8f3xq92`.
-   Anyone who knows the name can see your alerts, so keep it secret.
-3. Allow notifications when it asks.
+| Alert | When |
+|---|---|
+| 🎾 90%+ | A player is 90%+ in set 2 or 3 |
+| 🎾 80%+ | A player is 80%+ in set 2 or 3 (only the 90% alert is sent if both trigger at once) |
+| ⚡ Big swing | A player's price jumps 20+ points within 5 minutes |
+| 🔥 Comeback | A player who opened under 30% climbs over 60% |
+| 🚨 Favorite in trouble | A player who opened at 85%+ falls under 50% |
+| 🎯 Deciding set | Set 3 (or set 5 in best-of-5, or a doubles match tiebreak) starts |
+| 🎾 Tiebreak | A set reaches 6–6 |
+| 📊 Daily recap | 10 AM Central: the last 24h of alerts, 90%+ results, and each alert type's all-time record |
 
-## 2. Run the watcher (pick one)
+## Tracking
+Every alert is saved to `data/alerts.csv` with its price, then filled in with whether that player won.
+The recap shows the profit or loss per contract if you had bought the player in each alert, after an estimated Kalshi fee.
+For swing alerts that's the player who rose, for "favorite in trouble" it's the favorite who dropped, and for deciding sets and tiebreaks it's whoever was favored at the time.
 
-**Option A – Free, runs 24/7 (GitHub)**
-1. Create a **public** repo on github.com.
-2. Upload `kalshi_tennis_alert.py` to the repo root.
-3. Upload `tennis-alert.yml` to `.github/workflows/tennis-alert.yml`.
-4. Go to Settings → Secrets and variables → Actions → **New repository secret**. Set the name to `NTFY_TOPIC` and the value to your topic.
-5. Go to the Actions tab → *Kalshi tennis alerts* → **Run workflow**. After that it restarts every hour on its own.
+## Settings
+Change these by adding `env:` entries in `.github/workflows/tennis-alert.yml`:
+`ALERTS` (default `high90,high80,swing,comeback,collapse,decider,tiebreak`), `HIGH_A` (90), `HIGH_B` (80), `SETS` (2,3),
+`SWING_POINTS` (20), `SWING_MINUTES` (5), `COMEBACK_FROM`/`COMEBACK_TO` (30/60), `COLLAPSE_FROM`/`COLLAPSE_TO` (85/50), `RECAP_HOUR` (10).
 
-**Option B – Any computer that stays on (Mac, PC, Raspberry Pi)**
-```
-NTFY_TOPIC=tennis-alerts-k8f3xq92 python3 kalshi_tennis_alert.py --test   # test push
-NTFY_TOPIC=tennis-alerts-k8f3xq92 python3 kalshi_tennis_alert.py          # run
-```
+To send a test push or a recap right away: Actions → Kalshi tennis alerts → Run workflow, then tick the box you want.
 
-## Tweaks (environment variables)
-| Variable | Default | Meaning |
-|---|---|---|
-| `THRESHOLD` | `90` | Percent that triggers an alert |
-| `SETS` | `2,3` | Sets that count (e.g. `2,3,4,5` for Slams) |
-| `PRICE_FIELD` | `last` | `last` = last trade price (the % Kalshi shows), `bid` = best Yes bid |
-| `POLL_SECONDS` | `20` | How often it checks |
-
-## Notes
-- It only reads Kalshi's public data. No account, no API key, and it never trades.
-- The set number comes from Kalshi's live score feed, which can lag a little or be missing on smaller ITF matches.
-- Run `python3 kalshi_tennis_alert.py --dry-run` to see what it's doing without sending pushes.
+The watcher only reads Kalshi's public data and never trades. Past results don't predict future ones.

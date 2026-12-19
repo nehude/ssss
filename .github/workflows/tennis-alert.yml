@@ -1,10 +1,11 @@
-# Runs the watcher ~24/7 for free: each hourly run watches for 57 minutes,
-# then saves alert history to data/ (which also keeps GitHub from pausing it).
+# Runs the watcher 24/7 for free: each run watches for ~57 minutes, saves alert
+# history to data/, then starts the next run itself. The schedule below is only
+# a backup in case the chain ever breaks.
 name: Kalshi tennis alerts
 
 on:
   schedule:
-    - cron: "0 * * * *"
+    - cron: "13,43 * * * *"
   workflow_dispatch:
     inputs:
       test_push:
@@ -18,6 +19,7 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 concurrency:
   group: tennis-alert
@@ -51,3 +53,9 @@ jobs:
           git add data/ || exit 0
           git commit -qm "Update alert data" || exit 0
           for i in 1 2 3; do git pull -q --rebase && git push -q && break; sleep 5; done
+
+      - name: Start the next run
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run tennis-alert.yml --ref main -R ${{ github.repository }}

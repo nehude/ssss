@@ -5,7 +5,10 @@ Kalshi Tennis Alerts
 Watches every live tennis match on Kalshi (public data, no account needed) and
 pushes iPhone notifications through ntfy (https://ntfy.sh).
 
-Alerts (turn any off with the ALERTS setting):
+Basketball (NBA, NCAA men's, NCAA women's):
+  bb85      a team is 85%+ in Q2, Q3, Q4 or overtime (2nd half or OT for NCAA men)
+
+Tennis alerts (turn any on/off with the ALERTS setting):
   high90    a player is 90%+ in set 2 or 3
   high80    a player is 80%+ in set 2 or 3
   swing     a player's price jumps 20+ points within 5 minutes
@@ -59,8 +62,12 @@ def env_num(name, default):
 NTFY_TOPIC = os.environ.get("NTFY_TOPIC", "").strip()
 NTFY_SERVER = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
 ALERTS = {a.strip() for a in os.environ.get(
-    "ALERTS", "high90,high80,swing,comeback,collapse,decider,tiebreak,closer,matchpt").split(",") if a.strip()}
+    "ALERTS", "high90,high80,bb85").split(",") if a.strip()}
 SETS = {int(s) for s in os.environ.get("SETS", "2,3").split(",") if s.strip()}
+BB_LEAGUES = {x.strip() for x in os.environ.get("BB_LEAGUES", "NBA,NCAAMB,NCAAWB").split(",") if x.strip()}
+BB_LEVEL = env_num("BB_LEVEL", 85)
+BB_MIN_PERIOD = 2
+TENNIS_EXTRAS = {"swing", "comeback", "collapse", "decider", "tiebreak", "closer", "matchpt"}
 HIGH_LEVELS = [("high90", env_num("HIGH_A", 90)), ("high80", env_num("HIGH_B", 80))]
 SWING_POINTS = env_num("SWING_POINTS", 20)
 SWING_MINUTES = env_num("SWING_MINUTES", 5)
@@ -78,7 +85,7 @@ MILESTONE_REFRESH_SECONDS = 300
 RESULT_CHECK_SECONDS = 600
 
 TENNIS_PREFIXES = ("KXATP", "KXWTA", "KXITF", "KXTENNIS")
-LIVE_WORDS = {"live", "started", "inprogress", "in_progress", "ongoing", "interrupted"}
+LIVE_WORDS = {"live", "started", "inprogress", "in_progress", "ongoing", "interrupted", "halftime"}
 
 LABELS = {
     "high90": "90%+ in set 2/3", "high80": "80%+ in set 2/3", "swing": "Big swing",
@@ -86,6 +93,7 @@ LABELS = {
     "decider": "Deciding set (favorite)", "tiebreak": "Tiebreak (favorite)",
     "closer": "One game from winning",
     "matchpt": "Match point",
+    "bb85": "Basketball 85%+ (Q2 on / 2nd half)",
 }
 
 DRY_RUN = "--dry-run" in sys.argv
@@ -194,6 +202,11 @@ def is_tennis(m):
     return any(t.upper().startswith(TENNIS_PREFIXES) for t in tickers)
 
 
+def is_basketball(m):
+    return (m.get("type") == "basketball_game"
+            and (m.get("details") or {}).get("league") in BB_LEAGUES)
+
+
 def fetch_tennis_milestones():
     since = (datetime.now(timezone.utc) - timedelta(hours=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
     out, cursor = [], None
@@ -204,7 +217,7 @@ def fetch_tennis_milestones():
         data = get_json("/milestones", params)
         if not data:
             break
-        out += [m for m in data.get("milestones", []) if is_tennis(m)]
+        out += [m for m in data.get("milestones", []) if is_tennis(m) or is_basketball(m)]
         cursor = data.get("cursor")
         if not cursor:
             break
@@ -379,6 +392,8 @@ def best_of(m):
 
 def tour_of(m):
     d = m.get("details") or {}
+    if is_basketball(m):
+        return d.get("league", "Basketball")
     tour = d.get("tour") or "Tennis"
     if "doubles" in str(m.get("type", "")).lower():
         tour += " Doubles"
@@ -468,6 +483,16 @@ def stats_line(rows):
             f"P&L {total / len(done):+.1f}¢/contract ({total / 100:+.2f} $ total)")
 
 
+def period_label(d):
+    try:
+        p = int(d.get("period") or 0)
+    except ValueError:
+        return "?"
+    if str(d.get("period_type", "quarter")).lower() == "half":
+        return f"H{p}" if p <= 2 else f"OT{p - 2}"
+    return f"Q{p}" if p <= 4 else f"OT{p - 4}"
+
+
 def build_recap(rows):
     now = datetime.now(timezone.utc)
     day_ago = now - timedelta(hours=24)
@@ -488,14 +513,15 @@ def build_recap(rows):
     for t in LABELS:
         if by_type.get(t):
             lines.append(f"• {LABELS[t]}: {stats_line(by_type[t])}")
-    by_tour = defaultdict(list)
-    for r in rows:
-        if r["type"] == "high90":
-            by_tour[r["tour"]].append(r)
-    if by_tour:
-        lines.append("\n90%+ by tour:")
-        for tour, rs in sorted(by_tour.items(), key=lambda x: -len(x[1])):
-            lines.append(f"• {tour}: {stats_line(rs)}")
+    for kind, label in (("high90", "Tennis 90%+ by tour"), ("bb85", "Basketball 85%+ by league")):
+        by_tour = defaultdict(list)
+        for r in rows:
+            if r["type"] == kind:
+                by_tour[r["tour"]].append(r)
+        if by_tour:
+            lines.append(f"\n{label}:")
+            for tour, rs in sorted(by_tour.items(), key=lambda x: -len(x[1])):
+                lines.append(f"• {tour}: {stats_line(rs)}")
     lines.append("\nFees are estimated. Past results don't predict future ones.")
     return "\n".join(lines)
 
@@ -544,8 +570,35 @@ class Watcher:
             if p is not None and t and t not in self.st["open"]:
                 self.st["open"][t] = {"p": p, "t": time.time()}
 
+    def check_basketball(self, m, d):
+        try:
+            period = int(d.get("period") or 0)
+        except ValueError:
+            return
+        if period < BB_MIN_PERIOD or "bb85" not in ALERTS:
+            return
+        title = m.get("title", "")
+        pl = period_label(d)
+        clock = d.get("period_remaining_time") or ""
+        if str(d.get("status", "")).lower() == "halftime":
+            clock = "halftime"
+        score = f"{d.get('away_points', '?')}-{d.get('home_points', '?')}"
+        league = (m.get("details") or {}).get("league", "")
+        for ev in match_events(m):
+            for mk in fetch_markets(ev):
+                p = price_pct(mk)
+                if p is None or p < BB_LEVEL:
+                    continue
+                name = player_name(mk)
+                self.fire(f"bb85|{mk['ticker']}|{pl}", "bb85", m, ev, mk, p, pl,
+                          f"🏀 {name} at {p:.0f}% — {pl} {clock}".strip(),
+                          f"{league}: {title}\nScore {score} (away-home). {name} is {p:.0f}¢.")
+            time.sleep(0.1)
+
     def check_match(self, m, d):
         s = current_set(d)
+        if s not in SETS and not (ALERTS & TENNIS_EXTRAS):
+            return  # only set-2/3 alerts are on, nothing to check yet
         title = m.get("title", "")
         for ev in match_events(m):
             mks = fetch_markets(ev)
@@ -655,7 +708,8 @@ class Watcher:
                 if time.time() - last_refresh > MILESTONE_REFRESH_SECONDS or not milestones:
                     milestones = fetch_tennis_milestones()
                     last_refresh = time.time()
-                    log(f"{len(milestones)} tennis matches started or starting soon")
+                    nb = sum(1 for x in milestones if is_basketball(x))
+                    log(f"{len(milestones) - nb} tennis matches + {nb} basketball games started or starting soon")
                 by_id = {m["id"]: m for m in milestones if m.get("id")}
                 live = fetch_live_data(list(by_id))
                 n_live = 0
@@ -663,8 +717,12 @@ class Watcher:
                     m = by_id.get(mid, {})
                     if is_live(d):
                         n_live += 1
-                        self.check_match(m, d)
-                    elif not is_over(d) and mid not in self.premarket_done:
+                        if is_basketball(m):
+                            self.check_basketball(m, d)
+                        else:
+                            self.check_match(m, d)
+                    elif (not is_over(d) and mid not in self.premarket_done and not is_basketball(m)
+                          and ALERTS & {"comeback", "collapse"}):
                         # grab pre-match prices so comeback/collapse know the opening odds
                         for ev in match_events(m):
                             self.record_open(fetch_markets(ev))
@@ -690,7 +748,7 @@ class Watcher:
 
 if __name__ == "__main__":
     if "--test" in sys.argv:
-        push("🎾 Kalshi tennis alert test", "If you see this, your iPhone alerts are working.",
+        push("🎾🏀 Kalshi alert test", "If you see this, your iPhone alerts are working.",
              click_url="https://kalshi.com/sports/tennis")
         sys.exit(0)
     if "--recap" in sys.argv:
